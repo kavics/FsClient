@@ -12,6 +12,7 @@ const {
   EventFlag,
 } = require('node-simconnect');
 const { createSavedPositionsFeature } = require('./saved-positions/service');
+const { createFlightTrackingFeature } = require('./flight-tracking/service');
 const { calculateRequiredVerticalSpeed, greatCircleDistanceNm } = require('./navigation');
 
 const app = express();
@@ -91,6 +92,19 @@ let simSpeedValue = 250;
 let simClientEvents = {};
 let targetAirportCoordinates = null;
 let targetAirportLookupId = 0;
+
+const flightTrackingFeature = createFlightTrackingFeature(io, {
+  databasePath: path.join(__dirname, 'data', 'flights.sqlite'),
+  findAirportByCode: (code) => savedPositionsFeature.findAirportByCode(code),
+  getSimulatorSnapshot: () => ({
+    connected: simConnected,
+    latitude: state.currentLatitude,
+    longitude: state.currentLongitude,
+    altitude: state.currentAltitude,
+    heading: state.currentHeading,
+    groundSpeed: state.groundSpeedKnots,
+  }),
+});
 
 const SIM_EVENT_GROUP_ID = 1;
 const SIM_EVENT_ID_BASE = 1000;
@@ -553,6 +567,7 @@ function connectToSim() {
 
       handle.on('quit', () => {
         simConnected = false;
+        endTrackedFlight();
         savedPositionsFeature.detach();
         updateState({ currentLatitude: null, currentLongitude: null, groundSpeedKnots: null });
         console.log('SimConnect closed by simulator');
@@ -560,6 +575,7 @@ function connectToSim() {
 
       handle.on('close', () => {
         simConnected = false;
+        endTrackedFlight();
         savedPositionsFeature.detach();
         updateState({ currentLatitude: null, currentLongitude: null, groundSpeedKnots: null });
         console.log('SimConnect connection closed');
@@ -604,6 +620,17 @@ function updateState(patch) {
       state.altitude
     );
   broadcastState();
+}
+
+function endTrackedFlight() {
+  try {
+    const endedFlight = flightTrackingFeature.endFlight();
+    if (endedFlight) {
+      console.log(`Flight ${endedFlight.flightId} completed after SimConnect disconnected`);
+    }
+  } catch (error) {
+    console.error('Unable to complete tracked flight after SimConnect disconnected:', error);
+  }
 }
 
 function handleSimControl(action, payload = {}) {
@@ -932,4 +959,7 @@ server.listen(PORT, () => {
   }
 });
 
-server.on('close', () => savedPositionsFeature.close());
+server.on('close', () => {
+  savedPositionsFeature.close();
+  flightTrackingFeature.close();
+});

@@ -66,7 +66,7 @@ h1 { margin: 12px 0 4px; font-size: clamp(1.5rem, 3vw, 2rem); }
   font-weight: 700;
 }
 .route-button:hover { background: #345b44; }
-.route-button:disabled { cursor: wait; opacity: 0.65; }
+.route-button:disabled { cursor: not-allowed; opacity: 0.65; }
 .message { min-height: 20px; margin: 12px 0; color: #aab8af; font-size: 0.82rem; }
 .message[data-kind="error"] { color: #ff9a9a; }
 

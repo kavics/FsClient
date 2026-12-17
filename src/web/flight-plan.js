@@ -4,6 +4,7 @@ const routeForm = document.getElementById('route-form');
 const originInput = document.getElementById('origin-code');
 const destinationInput = document.getElementById('destination-code');
 const showRouteButton = document.getElementById('show-route');
+const startFlightButton = document.getElementById('start-flight');
 const connection = document.getElementById('connection');
 const connectionLabel = document.getElementById('connection-label');
 const message = document.getElementById('message');
@@ -24,12 +25,25 @@ let aircraftMarker = null;
 let currentPosition = null;
 let currentDestination = null;
 let routeRequestId = 0;
+let resolvedRoute = null;
+let currentFlight = null;
+let lastHistorySequence = 0;
 let lastHistorySample = null;
+let startingFlight = false;
 const historyPoints = [];
 
 function setMessage(text, kind = '') {
   message.textContent = text;
   message.dataset.kind = kind;
+}
+
+function updateRouteControls() {
+  const flightActive = currentFlight?.status === 'active';
+  const locked = flightActive || startingFlight;
+  originInput.disabled = locked;
+  destinationInput.disabled = locked;
+  showRouteButton.disabled = locked || !socket.connected;
+  startFlightButton.disabled = locked || !socket.connected || !resolvedRoute;
 }
 
 function validPosition(state) {
@@ -86,14 +100,19 @@ function trimHistory(now) {
   }
 }
 
-function addHistorySample(position, altitude) {
-  const now = Date.now();
-  if (lastHistorySample && now - lastHistorySample.time < HISTORY_SAMPLE_INTERVAL_MS) {
-    return;
+function clearHistory() {
+  for (const point of historyPoints) {
+    if (point.segment) map.removeLayer(point.segment);
+    if (point.marker) map.removeLayer(point.marker);
   }
+  historyPoints.length = 0;
+  lastHistorySample = null;
+  lastHistorySequence = 0;
+}
 
-  const sample = { ...position, altitude, time: now, marker: null, segment: null };
-  if (lastHistorySample && now - lastHistorySample.time <= HISTORY_SAMPLE_INTERVAL_MS * 2) {
+function addHistorySample(position, altitude, timestamp = Date.now()) {
+  const sample = { ...position, altitude, time: timestamp, marker: null, segment: null };
+  if (lastHistorySample && timestamp - lastHistorySample.time <= HISTORY_SAMPLE_INTERVAL_MS * 2) {
     sample.segment = drawHistorySegment(lastHistorySample, sample);
   }
   const color = altitudeColor(altitude);
@@ -108,7 +127,7 @@ function addHistorySample(position, altitude) {
   }).addTo(map);
   historyPoints.push(sample);
   lastHistorySample = sample;
-  trimHistory(now);
+  trimHistory(timestamp);
 }
 
 function renderPosition(state) {
@@ -132,9 +151,7 @@ function renderPosition(state) {
   }
 
   const position = { latitude: state.currentLatitude, longitude: state.currentLongitude };
-  const altitude = Number.isFinite(state.currentAltitude) ? state.currentAltitude : 0;
   currentPosition = position;
-  addHistorySample(position, altitude);
   document.getElementById('position').textContent = `${position.latitude.toFixed(5)}, ${position.longitude.toFixed(5)}`;
   document.getElementById('altitude').textContent = Number.isFinite(state.currentAltitude)
     ? `${Math.round(state.currentAltitude).toLocaleString('hu-HU')} ft`
@@ -200,8 +217,43 @@ function renderRoute(route) {
   map.fitBounds(routeLayer.getBounds(), { padding: [40, 40], maxZoom: 9 });
 }
 
+function clearRoute() {
+  if (routeLayer) map.removeLayer(routeLayer);
+  if (airportLayer) map.removeLayer(airportLayer);
+  routeLayer = null;
+  airportLayer = null;
+  currentDestination = null;
+  document.getElementById('distance').textContent = '—';
+}
+
+function showActiveFlight(flight) {
+  currentFlight = flight;
+  resolvedRoute = null;
+  if (!flight) {
+    clearHistory();
+    clearRoute();
+    updateRouteControls();
+    return;
+  }
+
+  originInput.value = flight.origin.code;
+  destinationInput.value = flight.destination.code;
+  renderRoute(flight);
+  clearHistory();
+  for (const position of flight.positions || []) {
+    addHistorySample(
+      { latitude: position.latitude, longitude: position.longitude },
+      position.altitude,
+      position.timestamp,
+    );
+    lastHistorySequence = Math.max(lastHistorySequence, position.sequence || 0);
+  }
+  updateRouteControls();
+}
+
 routeForm.addEventListener('submit', (event) => {
   event.preventDefault();
+  if (currentFlight?.status === 'active' || startingFlight) return;
   const originCode = originInput.value.trim().toUpperCase();
   const destinationCode = destinationInput.value.trim().toUpperCase();
   if (!/^[A-Z0-9]{3,4}$/.test(originCode) || !/^[A-Z0-9]{3,4}$/.test(destinationCode)) {
@@ -210,37 +262,93 @@ routeForm.addEventListener('submit', (event) => {
   }
 
   const requestId = ++routeRequestId;
+  resolvedRoute = null;
+  updateRouteControls();
   showRouteButton.disabled = true;
-  currentDestination = null;
-  if (routeLayer) {
-    map.removeLayer(routeLayer);
-    routeLayer = null;
-  }
-  if (airportLayer) {
-    map.removeLayer(airportLayer);
-    airportLayer = null;
-  }
-  document.getElementById('distance').textContent = '—';
+  clearRoute();
   setMessage('Repülőterek keresése…');
   socket.emit('flightRoute:resolve', { originCode, destinationCode }, (result) => {
     if (requestId !== routeRequestId) return;
-    showRouteButton.disabled = false;
+    showRouteButton.disabled = !socket.connected;
     if (!result?.ok) {
       setMessage(result?.error || 'Nem sikerült feloldani a repülőtereket.', 'error');
+      updateRouteControls();
       return;
     }
 
     renderRoute(result);
+    resolvedRoute = { originCode, destinationCode };
+    updateRouteControls();
     setMessage(`${result.origin.code} → ${result.destination.code} útvonala megjelenítve.`);
+  });
+});
+
+for (const input of [originInput, destinationInput]) {
+  input.addEventListener('input', () => {
+    resolvedRoute = null;
+    clearRoute();
+    updateRouteControls();
+  });
+}
+
+startFlightButton.addEventListener('click', () => {
+  if (!resolvedRoute || currentFlight?.status === 'active' || startingFlight) return;
+  startingFlight = true;
+  updateRouteControls();
+  setMessage('Repülés indítása…');
+  socket.emit('flight:start-request', resolvedRoute, (result) => {
+    startingFlight = false;
+    updateRouteControls();
+    if (!result?.ok) {
+      setMessage(result?.error?.message || 'Nem sikerült elindítani a repülést.', 'error');
+      return;
+    }
+    if (!currentFlight || currentFlight.flightId !== result.flight.flightId) {
+      showActiveFlight(result.flight);
+    }
   });
 });
 
 socket.on('connect', () => {
   connection.dataset.state = 'connected';
   connectionLabel.textContent = 'Szerverhez kapcsolódva';
+  updateRouteControls();
+  socket.emit('flight:sync-request');
 });
 socket.on('disconnect', () => {
   connection.dataset.state = 'disconnected';
   connectionLabel.textContent = 'Szerverkapcsolat megszakadt';
+  updateRouteControls();
 });
 socket.on('state', renderPosition);
+socket.on('flight:sync-response', (flight) => {
+  showActiveFlight(flight);
+  if (flight) {
+    setMessage(`${flight.origin.code} → ${flight.destination.code} · aktív közös repülés.`);
+  } else {
+    setMessage('Nincs aktív repülés. Add meg a repülőtereket az útvonal megjelenítéséhez.');
+  }
+});
+socket.on('flight:started', (flight) => {
+  showActiveFlight(flight);
+  setMessage('A közös repülés elindult. Az útvonal és az adatok mostantól csak olvashatók.');
+});
+socket.on('flight:position-update', ({ flightId, position } = {}) => {
+  if (!currentFlight || currentFlight.flightId !== flightId || !position) return;
+  if (!Number.isFinite(position.sequence) || position.sequence <= lastHistorySequence) return;
+  lastHistorySequence = position.sequence;
+  currentFlight.sequence = position.sequence;
+  addHistorySample(
+    { latitude: position.latitude, longitude: position.longitude },
+    position.altitude,
+    position.timestamp,
+  );
+});
+socket.on('flight:ended', (flight) => {
+  if (!currentFlight || currentFlight.flightId !== flight.flightId) return;
+  currentFlight.status = 'completed';
+  currentFlight.endTime = flight.endTime;
+  resolvedRoute = null;
+  updateRouteControls();
+  setMessage('A szimulátor leválasztása miatt a repülés lezárult.');
+});
