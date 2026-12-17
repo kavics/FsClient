@@ -144,3 +144,6 @@ vite.config.ts.timestamp-*
 
 # FSClient runtime data
 /src/server/data/
+
+# Local-only plans
+/plans/
